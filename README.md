@@ -1,5 +1,6 @@
 # CleanCar Site Finance Dashboard
 
+
 A Progressive Web App that turns one CleanCar location's site workbook into a financial statement analysis dashboard:
 
 - **Cost of capital**: CAPM cost of equity with a pure-play beta (Hamada unlevering and relevering), yield to maturity on the site's allocated debt, target capital-structure weights for a private site, and a WACC sensitivity table.
