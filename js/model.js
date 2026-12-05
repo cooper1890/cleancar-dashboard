@@ -1,210 +1,302 @@
-/* Financial model: cost of capital, percent-of-sales forecast with an EFN plug, working-capital ratios.
-   Pure functions of the parsed workbook and the assumptions on screen. */
+/* Financial model for one CleanCar site: cost of capital, three-statement forecast with an EFN plug,
+   cash flow statement and free cash flow, and short-term asset management. Pure functions of the parsed
+   workbook and the assumptions on screen. */
 (function (global) {
   'use strict';
 
-  // Built-in peer benchmark: Mister Car Wash, USD millions, from "MCW Financials and Ratios.xlsx".
-  // Replaced automatically when that workbook (or next year's version) is uploaded.
-  var DEFAULT_PEER = {
-    name: 'Mister Car Wash (MCW)', years: [2025, 2024, 2023, 2022, 2021], unit: 'millions', builtIn: true,
-    series: {
-      revenue: [1051.73, 994.73, 927.07, 876.51, 758.36], cogs: [null, 290.71, 279.38, 268.47, null],
-      ebit: [200.2, 178.93, 178.15, 187.72, -4.51], interest: [58.88, 79.49, 75.1, 41.9, 39.42],
-      pretax: [140.84, 102.67, 103.04, 145.82, -47.14], tax: [37.76, 32.43, 22.91, 32.92, -25.09],
-      ni: [103.08, 70.24, 80.13, 112.9, -22.05], cash: [28.45, 67.46, 19.05, 65.15, 19.74],
-      ar: [0.64, 0.79, 6.3, 3.94, 1.09], inv: [5.49, 5.73, 8.95, 9.17, 6.33], ca: [59.68, 99.09, 60.89, 106.14, 58.84],
-      ap: [27.82, 30.02, 33.64, 25.65, 27.35], cl: [184.85, 186.97, 169.56, 154.49, 130.23],
-      ta: [3173.14, 3101.8, 2881.54, 2686.23, 2448.1], equity: [1133.01, 998.35, 915.04, 801.13, 657.15],
-      ltDebt: [1715.61, 1812.97, 1720.87, 1670.38, 1629.25], stDebt: [54.5, 56.71, 44.73, 41.04, 37.9],
-      prepaid: [9.62, 11.59, 11.88, 12.62, 8.77]
-    }
+  /* Market inputs (all editable on screen). Sources are listed in README.md and on the Cost of capital tab. */
+  var MARKET = {
+    rf: 0.0493, rfNote: '10-year US Treasury yield, close Nov 30, 2026 (U.S. Treasury par yield curve)',
+    mrp: 0.055, mrpNote: 'Within the 5% to 6% range used by Kroll and Damodaran for the US equity premium',
+    tax: 0.25, taxNote: '21% federal + about 4.5% Utah. The site is held in LLCs (pass-through), so this is the owners’ rate',
+    comps: [
+      { name: 'Mister Car Wash (MCW)', beta: 1.29, debt: 1750, equity: 2340, on: true,
+        note: 'Pure-play car wash. 5-year beta from stockanalysis.com; debt $1.75B and equity $2.34B at its last trade before going private in 2026.' },
+      { name: 'Driven Brands (DRVN)', beta: 0.96, debt: 2220, equity: 1940, on: false,
+        note: 'Auto services (Take 5 oil change); sold most US car washes in 2025, so a cross-check only. stockanalysis.com, Oct 23, 2026.' }
+    ],
+    evMultiple: 10
   };
 
-  // Market inputs gathered Dec 3, 2026. All editable on screen.
-  var MARKET = {
-    rf: 0.0493, rfNote: '10-year US Treasury, close Nov 30, 2026',
-    mrp: 0.055, mrpNote: 'Common textbook range 5% to 6%',
-    peerBeta: 1.29, peerBetaNote: 'MCW 5-year beta (stockanalysis.com). MCW was taken private in May 2026, so this is its last traded beta',
-    peerDebt: 1750, peerEquity: 2340, peerCapNote: 'MCW total debt $1.75B and market cap $2.34B at its last trade',
-    tax: 0.25, taxNote: 'Assumed 21% federal + ~4.5% Utah. CleanCar is an LLC, so this is the owners’ tax, not an entity tax'
-  };
+  /* Peer benchmark for working capital: Mister Car Wash FY2025, $ millions, from "MCW Financials and Ratios.xlsx".
+     FY2025 cost of revenue is blank in that file, so the FY2024 ratio of cost to revenue is applied. */
+  var DEFAULT_PEER = { name: 'Mister Car Wash (MCW) FY2025, built in', year: 2025,
+    revenue: 1051.73, cogs: 1051.73 * (290.71 / 994.73), ar: 0.64, inv: 5.49, ap: 27.82 };
 
   function sum(a) { return a.reduce(function (s, x) { return s + (x || 0); }, 0); }
-  function safeDiv(a, b) { return b ? a / b : null; }
+  function div(a, b) { return b ? a / b : null; }
 
-  /* ---------- Base year ---------- */
-  function buildBase(parsed) {
-    var is = parsed.is, bs = parsed.bs, warn = [], notes = parsed.notes.slice();
-    var j = is.years.length - 1;
-    var year = is.years[j];
-    var L = is.lines;
-    var period = bs.periods[bs.periods.length - 1];
-    if (bs.year && bs.year !== year) warn.push('The balance sheet is for ' + bs.year + ' but the latest income statement year is ' + year + '.');
-    if (period.TLE !== null && Math.abs(period.TA - period.TLE) > 1) warn.push('The balance sheet does not balance: assets minus liabilities and equity = ' + Math.round(period.TA - period.TLE).toLocaleString() + '.');
-
-    // Identical consecutive months usually mean the books were not closed for those months.
-    var same = 0;
-    for (var k = 1; k < bs.periods.length; k++) if (bs.periods[k].TA === bs.periods[k - 1].TA && bs.periods[k].buckets.equity === bs.periods[k - 1].buckets.equity) same++;
-    if (bs.kind === 'monthly' && same >= 2) {
-      var firstDiff = 1; while (firstDiff < bs.periods.length && bs.periods[firstDiff].TA === bs.periods[0].TA) firstDiff++;
-      notes.push('Balance sheet months ' + bs.periods[0].label + ' to ' + bs.periods[firstDiff - 1].label + ' carry identical balances, so the monthly trend is only informative from ' + (bs.periods[firstDiff] ? bs.periods[firstDiff].label : '') + ' on.');
+  /* ---------------- Base: two historical years from the workbook ---------------- */
+  function buildBase(p) {
+    var L = p.is.lines, warn = [], notes = [];
+    function find(re, sec) {
+      for (var i = 0; i < L.length; i++) if (L[i].has && re.test(L[i].name) && (!sec || L[i].section === sec)) return L[i].vals.slice();
+      return null;
     }
-    var bsNI = period.leaves.filter(function (x) { return /^net income$/i.test(x.label); })[0];
-    if (bsNI && Math.abs(bsNI.v - L.ni[j]) > 1000) notes.push('Net income on the balance sheet (' + fmtM(bsNI.v) + ') differs from the income statement (' + fmtM(L.ni[j]) + '). The forecast starts from balance sheet equity and income statement margins.');
+    function leaves(test) {
+      var out = [0, 0];
+      L.forEach(function (l) { if (!l.total && l.has && test(l)) { out[0] += l.vals[0]; out[1] += l.vals[1]; } });
+      return out;
+    }
+    function or(a, b) { return a || b; }
+    var years = p.is.cols.map(function (c) { return c.fy; });
+    var rev = or(find(/^total income$/), find(/^total revenues?$/));
+    var cogs = find(/^total cost of (sales|goods sold|revenue)$/) || [0, 0];
+    var opex = find(/^total operating expenses$/) || [0, 0];
+    var ga = find(/^total general and administrative$/) || [0, 0];
+    var ni = find(/^net income$/);
+    var netOrd = find(/^net ordinary income$/);
+    if (!rev || !ni) throw new Error('The income statement is missing a "Total - Income" or "Net Income" row.');
+    var interest = find(/^total interest expense$/) || leaves(function (l) { return /interest/.test(l.name) && l.section === 'otherexp'; });
+    var extinguish = leaves(function (l) { return /extinguish/.test(l.name); });
+    var daGA = leaves(function (l) { return /depreciation|amortization/.test(l.name) && l.section !== 'otherexp'; });
+    var daOther = leaves(function (l) { return /depreciation|amortization/.test(l.name) && l.section === 'otherexp'; });
+    var tax = leaves(function (l) { return /income tax/.test(l.name); });
+    var cars = find(/car count/, 'stat'), passes = find(/unlimited passes/, 'stat');
+    var member = leaves(function (l) { return l.section === 'income' && /unlimited/.test(l.name); });
+    var fleet = find(/^total fleet revenue$/) || leaves(function (l) { return l.section === 'income' && /fleet|dealership/.test(l.name); });
+    var labor = find(/^total labor$/) || [0, 0], chem = find(/^total chemicals$/) || [0, 0];
 
-    var b = period.buckets;
-    var clDebtLease = sum(period.leaves.filter(function (x) { return x.sec === 'CL' && (x.bucket === 'debt' || x.bucket === 'lease'); }).map(function (x) { return x.v; }));
-    var opexDA = Math.min(is.da[j], L.opex[j] || 0);
-    var hist = is.years.map(function (y, i) {
-      return { year: y, revenue: L.revenue[i], cogs: L.cogs[i], gp: L.gp[i], opex: L.opex[i], ebit: L.ebit[i], interest: L.interestExp[i], ni: L.ni[i], da: is.da[i] };
+    var counts = p.counts ? p.counts.months : [];
+    function fyCounts(fy) { var m = counts.filter(function (x) { return x.fy === fy; }); return m.length ? m : null; }
+    var H = years.map(function (fy, k) {
+      var m = fyCounts(fy);
+      var c = cars ? cars[k] : (m ? sum(m.map(function (x) { return x.cars; })) : null);
+      var ps = passes ? passes[k] : (m ? sum(m.map(function (x) { return x.passes; })) / m.length : null);
+      var coCars = m && m[0].coCars !== null ? sum(m.map(function (x) { return x.coCars; })) : null;
+      var da = daGA[k] + daOther[k];
+      var ebit = ni[k] + interest[k] + tax[k];
+      var gp = rev[k] - cogs[k];
+      var nOrd = netOrd ? netOrd[k] : gp - opex[k] - ga[k];
+      var otherNet = ni[k] - nOrd + interest[k] + tax[k] + daOther[k]; // other income/expense excluding interest, D&A and tax
+      return {
+        fy: fy, revenue: rev[k], cogs: cogs[k], gp: gp, opex: opex[k], fourWall: gp - opex[k], ga: ga[k], gaExDA: ga[k] - daGA[k],
+        otherNet: otherNet, ebitda: ebit + da, da: da, ebit: ebit, interest: interest[k], interestRecurring: interest[k] - extinguish[k],
+        tax: tax[k], ni: ni[k], cars: c, passes: ps, coCars: coCars, carShare: coCars ? c / coCars : null,
+        member: member[k], other: rev[k] - member[k], fleet: fleet[k], labor: labor[k], chem: chem[k],
+        revPerCar: div(rev[k], c), cogsPerCar: div(cogs[k], c), laborPerCar: div(labor[k], c), chemPerCar: div(chem[k], c),
+        arpu: ps ? member[k] / ps / 12 : null, passesPer100: c ? ps / (c / 12) * 100 : null
+      };
     });
-    return {
-      year: year, bsLabel: period.label + ' ' + (bs.year || ''), hist: hist,
-      revenue: L.revenue[j], cogs: L.cogs[j], opex: L.opex[j], da: is.da[j], opexExDA: (L.opex[j] || 0) - opexDA,
-      ebit: L.ebit[j], interest: L.interestExp[j] || 0, ni: L.ni[j],
-      bs: {
-        cash: b.cash, ar: b.ar, relRec: b.relRec, inv: b.inv, otherCA: b.otherCA,
-        nfa: b.grossFA + b.accDep, rou: b.rou, otherLTA: b.otherLTA,
-        ap: b.ap, accrued: b.accrued, defRev: b.defRev, relPay: b.relPay, lease: b.lease, debt: b.debt, otherLTL: b.otherLTL,
-        equity: b.equity, TA: period.TA, CA: period.totals.CA, CL: period.totals.CL, clDebtLease: clDebtLease
-      },
-      period: period, warnings: warn, notes: notes
-    };
+    var chk = H.map(function (h) { return Math.abs(h.revenue - h.cogs - h.opex - h.gaExDA + h.otherNet - h.ebitda); });
+    if (chk.some(function (x) { return x > 2; })) warn.push('Income statement subtotals do not add up to net income (gap ' + Math.round(Math.max.apply(null, chk)).toLocaleString() + ').');
+
+    // Balance sheet
+    var BS = p.bs.periods.map(function (q, k) {
+      var l = q.lines, g = function (key) { return l[key] || 0; };
+      var b = {
+        fy: p.bs.cols[k].fy, label: p.bs.cols[k].label,
+        cash: g('cash'), ar: g('ar'), inv: g('inv'), prepaid: g('prepaid'),
+        land: g('land'), bldg: g('bldg'), equip: g('equip'), accDep: g('accDep'),
+        rou: g('rou'), deposits: g('deposits'), otherA: q.other.assets,
+        ap: g('ap'), cc: g('cc'), accrued: g('accrued'), defRev: g('defRev'), lease: g('lease'), debt: g('debt'), otherL: q.other.liab,
+        owners: g('owners'), re: g('re'), homeOffice: g('homeOffice'), otherE: q.other.equity, totals: q.totals
+      };
+      b.tca = b.cash + b.ar + b.inv + b.prepaid;
+      b.gppe = b.land + b.bldg + b.equip;
+      b.nppe = b.gppe + b.accDep;
+      b.otherLTA = b.rou + b.deposits + b.otherA;
+      b.ta = b.tca + b.nppe + b.otherLTA;
+      b.tl = b.ap + b.cc + b.accrued + b.defRev + b.lease + b.debt + b.otherL;
+      b.te = b.owners + b.re + b.homeOffice + b.otherE;
+      b.tle = b.tl + b.te;
+      b.gap = b.ta - b.tle;
+      if (q.totals.ta !== undefined && Math.abs(q.totals.ta - b.ta) > 2) warn.push('Balance sheet ' + b.label + ': lines add to ' + Math.round(b.ta).toLocaleString() + ' but TOTAL ASSETS shows ' + Math.round(q.totals.ta).toLocaleString() + '.');
+      if (Math.abs(b.gap) > 2) warn.push('Balance sheet ' + b.label + ' does not balance (assets minus liabilities & equity = ' + Math.round(b.gap).toLocaleString() + '). The difference is carried in equity.');
+      b.nwcOp = b.ar + b.inv + b.prepaid - b.ap - b.cc - b.accrued - b.defRev;
+      return b;
+    });
+    if (p.bs.unknown.length) notes.push('Balance sheet lines not recognized by name and grouped as "other": ' + p.bs.unknown.join('; ') + '.');
+    if (BS[0].fy !== years[0] || BS[1].fy !== years[1]) warn.push('Balance sheet dates (FY' + BS[0].fy + ', FY' + BS[1].fy + ') do not match the income statement years (FY' + years.join(', FY') + ').');
+
+    // Site-coded vs allocated detail from the hidden GL tabs
+    var site = null;
+    if (p.dataBS) {
+      var bl = p.dataBS.byLine, g2 = function (name, k) { var e = bl[name]; return e ? e.site[k] : null; };
+      site = [0, 1].map(function (k) {
+        var ap = g2('accounts payable', k), inv = g2('inventory & site supplies', k);
+        return { ap: ap === null ? null : -ap, inv: inv, cc: g2('credit cards payable', k) === null ? null : -g2('credit cards payable', k) };
+      });
+    }
+    var pl = p.dataPL ? { siteNI: p.dataPL.site.map(function (x) { return -x; }), allocNI: p.dataPL.alloc.map(function (x) { return -x; }), allocBy: p.dataPL.allocBy } : null;
+    if (pl && Math.abs(pl.siteNI[1] + pl.allocNI[1] - H[1].ni) > 5) notes.push('Data_PL site + allocated amounts (' + Math.round(pl.siteNI[1] + pl.allocNI[1]).toLocaleString() + ') differ from the income statement net income.');
+
+    if (BS[1].ap < 0) notes.push('Reported accounts payable is a debit balance (' + Math.round(BS[1].ap).toLocaleString() + ') because the allocated company AP pool carries a debit balance. Site-coded AP from Data_BS is shown alongside it.');
+    if (BS[1].te < 0) notes.push('Site equity is negative (' + Math.round(BS[1].te).toLocaleString() + '): allocated debt exceeds the site’s net assets, so book capital-structure weights are not meaningful.');
+    if (H[1].da > 5 * Math.max(1, H[0].da)) notes.push('Depreciation jumps from ' + Math.round(H[0].da).toLocaleString() + ' to ' + Math.round(H[1].da).toLocaleString() + '. The current year is used as the run-rate.');
+    if (Math.abs(H[0].otherNet) > 0.05 * H[0].revenue) notes.push('Prior year includes ' + Math.round(-H[0].otherNet).toLocaleString() + ' of non-recurring other expense (rent before the property was owned, loss on asset sales). The forecast leaves these out by default.');
+
+    return { title: p.title, subtitle: p.subtitle, years: years, H: H, BS: BS, site: site, pl: pl, counts: counts,
+      bsShare: p.alloc ? p.alloc.bsShare : {}, warnings: warn.concat(p.warnings || []), notes: notes, sheets: p.sheets };
   }
 
-  /* ---------- Cost of capital ---------- */
-  function wacc(a) {
-    var peerDE = a.peerDebt / a.peerEquity;
-    var betaU = a.peerBeta / (1 + (1 - a.tax) * peerDE);
-    var wD = a.wD, wE = 1 - wD;
-    var targetDE = wE > 0 ? wD / wE : 0;
-    var betaL = betaU * (1 + (1 - a.tax) * targetDE);
-    var rE = a.rf + betaL * a.mrp + a.sizePrem;
-    var rDafter = a.rD * (1 - a.tax);
-    return { peerDE: peerDE, betaU: betaU, targetDE: targetDE, betaL: betaL, rE: rE, rDafter: rDafter, wD: wD, wE: wE, wacc: wE * rE + wD * rDafter };
+  /* ---------------- Historical cash flow (derived from two balance sheets + income statement) ---------------- */
+  function histCashFlow(b) {
+    var P = b.BS[0], C = b.BS[1], h = b.H[1];
+    var dWC = -((C.ar - P.ar) + (C.inv - P.inv) + (C.prepaid - P.prepaid)) + ((C.ap - P.ap) + (C.cc - P.cc) + (C.accrued - P.accrued) + (C.defRev - P.defRev));
+    var cfo = h.ni + h.da + dWC;
+    var capex = (C.nppe - P.nppe) + h.da;
+    var cfi = -capex - (C.otherLTA - P.otherLTA);
+    var dDebt = C.debt - P.debt, dLease = C.lease - P.lease, dOwners = C.owners - P.owners, dHO = C.homeOffice - P.homeOffice;
+    var allocEq = (C.re - P.re) - h.ni + (C.otherE - P.otherE) + (C.otherL - P.otherL);
+    var cff = dDebt + dLease + dOwners + dHO + allocEq;
+    var dCA = -((C.ar - P.ar) + (C.inv - P.inv) + (C.prepaid - P.prepaid));
+    return { ni: h.ni, da: h.da, dWC: dWC, dCA: dCA, dCL: dWC - dCA, cfo: cfo, capex: capex, cfi: cfi, dDebt: dDebt, dLease: dLease, dOwners: dOwners, dHO: dHO, allocEq: allocEq,
+      cff: cff, net: cfo + cfi + cff, dCash: C.cash - P.cash,
+      fcf: h.ebit * (h.ebit > 0 ? 1 - MARKET.tax : 1) + h.da - capex + dWC };
   }
 
-  function peerWacc(peer, a) {
-    var s = peer.series, i = 0;
-    var debt = (s.ltDebt[i] || 0) + (s.stDebt[i] || 0);
-    var rD = safeDiv(s.interest[i], debt) || 0;
-    var t = safeDiv(s.tax[i], s.pretax[i]); if (t === null || t < 0) t = a.tax;
-    var E = a.peerEquity, D = a.peerDebt;
-    var rE = a.rf + a.peerBeta * a.mrp;
-    var wD = D / (D + E);
-    return { rD: rD, tax: t, rE: rE, wD: wD, wacc: (1 - wD) * rE + wD * rD * (1 - t) };
-  }
-
-  /* ---------- Forecast with EFN plug ---------- */
-  function defaultAssumptions(base) {
-    var S = base.revenue, B = base.bs, h = base.hist;
-    var g = h.length >= 2 ? h[h.length - 1].revenue / h[h.length - 2].revenue - 1 : 0.1;
-    var nfa0 = B.nfa;
+  /* ---------------- Forecast defaults ---------------- */
+  function defaultAssumptions(b) {
+    var P = b.H[0], C = b.H[1], B0 = b.BS[0], B = b.BS[1], R = C.revenue;
+    function g(a, z) { return a && z !== null && a !== null ? z / a - 1 : 0; }
+    var capex = Math.max(0, (B.nppe - B0.nppe) + C.da);
     return {
       years: 3,
-      growth: [0.10, 0.08, 0.06, 0.05, 0.05],
-      histGrowth: g,
-      cogsPct: base.cogs / S, opexPct: base.opexExDA / S, daPct: nfa0 ? base.da / nfa0 : 0,
-      tax: MARKET.tax, payout: 0,
-      intRate: B.debt ? base.interest / B.debt : 0.07,
-      pct: { cash: B.cash / S, ar: B.ar / S, inv: B.inv / S, otherCA: B.otherCA / S, nfa: B.nfa / S, ap: B.ap / S, accrued: B.accrued / S, defRev: B.defRev / S },
-      chargeInterestOnEFN: true, capUtil: 1
+      carGrowth: g(P.cars, C.cars), passGrowth: g(P.passes, C.passes), arpuChange: g(P.arpu, C.arpu), otherGrowth: g(P.other, C.other),
+      cogsPerCar: C.cogsPerCar || C.cogs / R, opexPct: C.opex / R, gaPct: C.gaExDA / R, includeOther: false,
+      daRate: B0.nppe ? C.da / B0.nppe : 0.05, capexPct: capex / R,
+      intRate: div(C.interestRecurring, (B0.debt + B.debt) / 2) || 0.08, efnInterest: true, entityTax: 0, payout: 0, debtChange: 0,
+      cashPct: B.cash / R, prepaidPct: B.prepaid / R, ccPct: B.cc / R, accruedPct: B.accrued / R, defRevPct: B.defRev / R,
+      dso: B.ar / R * 365, dio: C.cogs ? B.inv / C.cogs * 365 : 0, dpo: C.cogs ? B.ap / C.cogs * 365 : 0
     };
   }
 
-  function forecast(base, a) {
-    var B = base.bs, cols = [];
-    var prev = {
-      year: base.year, revenue: base.revenue, cash: B.cash, ar: B.ar, relRec: B.relRec, inv: B.inv, otherCA: B.otherCA,
-      nfa: B.nfa, rou: B.rou, otherLTA: B.otherLTA, ap: B.ap, accrued: B.accrued, defRev: B.defRev,
-      relPay: B.relPay, lease: B.lease, debt: B.debt, otherLTL: B.otherLTL, equity: B.equity, efnCum: 0
-    };
-    for (var t = 0; t < a.years; t++) {
-      var c = { year: prev.year + 1 };
-      c.growth = a.growth[t] || 0;
-      c.revenue = prev.revenue * (1 + c.growth);
-      c.cogs = a.cogsPct * c.revenue;
-      c.gp = c.revenue - c.cogs;
-      c.opex = a.opexPct * c.revenue;
-      c.da = a.daPct * prev.nfa;
-      c.ebit = c.gp - c.opex - c.da;
-      c.interest = a.intRate * (prev.debt + (a.chargeInterestOnEFN ? Math.max(prev.efnCum, 0) : 0));
-      c.ebt = c.ebit - c.interest;
-      c.tax = Math.max(c.ebt, 0) * a.tax;
-      c.ni = c.ebt - c.tax;
-      c.dist = Math.max(c.ni, 0) * a.payout;
-      c.addRE = c.ni - c.dist;
-      // Balance sheet: spontaneous items move with sales; financing and lease items held constant.
-      ['cash', 'ar', 'inv', 'otherCA', 'ap', 'accrued', 'defRev'].forEach(function (k) { c[k] = a.pct[k] * c.revenue; });
-      // Fixed assets: only grow once sales pass full-capacity sales (base sales / capacity used).
-      var fullCap = base.revenue / Math.max(a.capUtil, 0.01);
-      c.nfa = Math.max(B.nfa, B.nfa / fullCap * c.revenue);
-      ['relRec', 'rou', 'otherLTA', 'relPay', 'lease', 'debt', 'otherLTL'].forEach(function (k) { c[k] = prev[k]; });
-      c.equity = prev.equity + c.addRE;
-      c.CA = c.cash + c.ar + c.relRec + c.inv + c.otherCA;
-      c.TA = c.CA + c.nfa + c.rou + c.otherLTA;
-      c.liabNoEFN = c.ap + c.accrued + c.defRev + c.relPay + c.lease + c.debt + c.otherLTL;
-      c.efnCum = c.TA - c.liabNoEFN - c.equity;   // the plug
-      c.efn = c.efnCum - prev.efnCum;             // new financing needed this year
-      c.TLE = c.liabNoEFN + c.efnCum + c.equity;
-      // EFN decomposition (textbook AFN): required asset growth - spontaneous liabilities - retained earnings.
-      c.dAssets = c.TA - (prev.TA !== undefined ? prev.TA : B.TA);
-      c.dSpontL = (c.ap + c.accrued + c.defRev) - (prev.ap + prev.accrued + prev.defRev);
-      // Cash flow (indirect).
-      c.cfo = c.ni + c.da - (c.ar - prev.ar) - (c.inv - prev.inv) - (c.otherCA - prev.otherCA) + (c.ap - prev.ap) + (c.accrued - prev.accrued) + (c.defRev - prev.defRev);
-      c.capex = c.nfa - prev.nfa + c.da;
-      c.cfi = -c.capex;
-      c.cff = c.efn - c.dist;
-      c.netCash = c.cfo + c.cfi + c.cff;
-      c.dCash = c.cash - prev.cash;
-      cols.push(c);
-      prev = c;
+  /* ---------------- Three-statement forecast with EFN plug ---------------- */
+  function forecast(b, fa, waccTax) {
+    var C = b.H[1], B = b.BS[1];
+    var prev = { fy: C.fy, cars: C.cars || 0, passes: C.passes || 0, arpu: C.arpu || 0, other: C.other, member: C.member,
+      cash: B.cash, ar: B.ar, inv: B.inv, prepaid: B.prepaid, nppe: B.nppe, otherLTA: B.otherLTA,
+      ap: B.ap, cc: B.cc, accrued: B.accrued, defRev: B.defRev, lease: B.lease, debt: B.debt, otherL: B.otherL,
+      owners: B.owners, re: B.re, homeOffice: B.homeOffice, otherE: B.otherE, efnCum: 0, revenue: C.revenue };
+    var out = [];
+    var hasDrivers = C.cars && C.passes && C.arpu;
+    for (var t = 0; t < fa.years; t++) {
+      var x = { fy: prev.fy + 1 };
+      if (hasDrivers) {
+        x.cars = prev.cars * (1 + fa.carGrowth); x.passes = prev.passes * (1 + fa.passGrowth); x.arpu = prev.arpu * (1 + fa.arpuChange);
+        x.member = x.passes * x.arpu * 12;
+      } else { x.cars = null; x.passes = null; x.arpu = null; x.member = prev.member * (1 + fa.passGrowth); }
+      x.other = prev.other * (1 + fa.otherGrowth);
+      x.revenue = x.member + x.other;
+      x.growth = x.revenue / prev.revenue - 1;
+      x.cogs = x.cars ? x.cars * fa.cogsPerCar : x.revenue * fa.cogsPerCar;
+      x.gp = x.revenue - x.cogs;
+      x.opex = x.revenue * fa.opexPct;
+      x.fourWall = x.gp - x.opex;
+      x.ga = x.revenue * fa.gaPct;
+      x.otherNet = fa.includeOther ? C.otherNet : 0;
+      x.ebitda = x.fourWall - x.ga + x.otherNet;
+      x.da = fa.daRate * prev.nppe;
+      x.ebit = x.ebitda - x.da;
+      x.interest = fa.intRate * prev.debt + (fa.efnInterest ? fa.intRate * prev.efnCum : 0);
+      x.ebt = x.ebit - x.interest;
+      x.tax = Math.max(0, x.ebt) * fa.entityTax;
+      x.ni = x.ebt - x.tax;
+      x.dist = x.ni > 0 ? x.ni * fa.payout : 0;
+      // Balance sheet
+      x.cash = x.revenue * fa.cashPct; x.ar = fa.dso * x.revenue / 365; x.inv = fa.dio * x.cogs / 365; x.prepaid = x.revenue * fa.prepaidPct;
+      x.tca = x.cash + x.ar + x.inv + x.prepaid;
+      x.capex = x.revenue * fa.capexPct;
+      x.nppe = prev.nppe + x.capex - x.da;
+      x.otherLTA = prev.otherLTA;
+      x.ta = x.tca + x.nppe + x.otherLTA;
+      x.ap = fa.dpo * x.cogs / 365; x.cc = x.revenue * fa.ccPct; x.accrued = x.revenue * fa.accruedPct; x.defRev = x.revenue * fa.defRevPct;
+      x.lease = prev.lease; x.otherL = prev.otherL; x.debt = prev.debt + fa.debtChange;
+      x.owners = prev.owners; x.homeOffice = prev.homeOffice; x.otherE = prev.otherE; x.re = prev.re + x.ni - x.dist;
+      x.te = x.owners + x.re + x.homeOffice + x.otherE;
+      x.tlPre = x.ap + x.cc + x.accrued + x.defRev + x.lease + x.debt + x.otherL;
+      x.efnCum = x.ta - x.tlPre - x.te;          // the plug: cumulative external funds needed
+      x.efn = x.efnCum - prev.efnCum;            // new funds needed this year
+      x.tl = x.tlPre + x.efnCum; x.tle = x.tl + x.te;
+      // Cash flow statement (indirect)
+      x.dAR = x.ar - prev.ar; x.dInv = x.inv - prev.inv; x.dPre = x.prepaid - prev.prepaid;
+      x.dAP = x.ap - prev.ap; x.dCC = x.cc - prev.cc; x.dAcc = x.accrued - prev.accrued; x.dDef = x.defRev - prev.defRev;
+      x.dWC = -(x.dAR + x.dInv + x.dPre) + (x.dAP + x.dCC + x.dAcc + x.dDef);
+      x.cfo = x.ni + x.da + x.dWC;
+      x.cfi = -x.capex;
+      x.cff = fa.debtChange + x.efn - x.dist;
+      x.netCash = x.cfo + x.cfi + x.cff; x.dCash = x.cash - prev.cash;
+      // Free cash flow to the firm: NOPAT + D&A - capex - increase in operating working capital
+      x.nopat = x.ebit > 0 ? x.ebit * (1 - waccTax) : x.ebit;
+      x.fcf = x.nopat + x.da - x.capex + x.dWC;
+      x.revPerCar = x.cars ? x.revenue / x.cars : null;
+      out.push(x); prev = x;
     }
-    return cols;
+    return out;
   }
 
-  /* ---------- Working capital ---------- */
-  function wcRatios(base) {
-    var B = base.bs, S = base.revenue, C = base.cogs;
-    var clAdj = B.CL - B.clDebtLease;
-    return {
-      dso: B.ar / (S / 365), dsoAll: (B.ar + B.relRec) / (S / 365),
-      dio: B.inv / (C / 365), dpo: B.ap / (C / 365),
-      ccc: B.inv / (C / 365) + B.ar / (S / 365) - B.ap / (C / 365),
-      invTurn: C / B.inv, arTurn: S / B.ar, apTurn: C / B.ap,
-      current: B.CA / B.CL, quick: (B.CA - B.inv) / B.CL, cashRatio: B.cash / B.CL,
-      currentAdj: B.CA / clAdj, quickAdj: (B.CA - B.inv) / clAdj, clAdj: clAdj,
-      nwc: B.CA - B.CL, nwcAdj: B.CA - clAdj, opNWC: B.ar + B.inv + B.otherCA - B.ap - B.accrued - B.defRev
-    };
+  /* ---------------- Cost of capital ---------------- */
+  function ytm(price, coupon, years, freq) {
+    // Yield to maturity of a bond/loan priced at `price` per 100 of par. Solved by bisection.
+    freq = freq || 1;
+    var n = Math.max(1, Math.round(years * freq)), c = 100 * coupon / freq;
+    function pv(y) { var r = y / freq, s = 0; for (var i = 1; i <= n; i++) s += c / Math.pow(1 + r, i); return s + 100 / Math.pow(1 + r, n); }
+    var lo = -0.5, hi = 1.5;
+    for (var k = 0; k < 200; k++) { var mid = (lo + hi) / 2; if (pv(mid) > price) lo = mid; else hi = mid; }
+    return (lo + hi) / 2;
+  }
+  function wacc(wa, b) {
+    var t = wa.tax;
+    var comps = wa.comps.map(function (c) {
+      var de = c.equity ? c.debt / c.equity : 0;
+      return { name: c.name, on: c.on, beta: c.beta, de: de, wd: c.debt / (c.debt + c.equity), betaU: c.beta / (1 + (1 - t) * de) };
+    });
+    var used = comps.filter(function (c) { return c.on; });
+    if (!used.length) used = comps.slice(0, 1);
+    var betaU = sum(used.map(function (c) { return c.betaU; })) / used.length;
+    var peerWd = sum(used.map(function (c) { return c.wd; })) / used.length;
+    var wD = wa.wdMethod === 'custom' ? wa.wdCustom : peerWd;
+    var de = wD / (1 - wD);
+    var betaL = betaU * (1 + (1 - t) * de);
+    var rE = wa.rf + betaL * wa.mrp + wa.sizePrem;
+    var rD = ytm(wa.price, wa.coupon, wa.maturity, wa.freq);
+    var w = wD * rD * (1 - t) + (1 - wD) * rE;
+    var B = b.BS[1], C = b.H[1];
+    var ev = C.ebitda * wa.evMultiple;
+    return { comps: comps, betaU: betaU, peerWd: peerWd, wD: wD, wE: 1 - wD, de: de, betaL: betaL, rE: rE, rD: rD, rDat: rD * (1 - t), wacc: w,
+      bookDebt: B.debt, bookEquity: B.te, bookWd: B.te > 0 ? B.debt / (B.debt + B.te) : null,
+      ev: ev, impliedEquity: ev - B.debt, mktWd: ev > B.debt && ev > 0 ? B.debt / ev : null,
+      fourWallReturn: div(C.fourWall, B.nppe), roic: div(C.ebit > 0 ? C.ebit * (1 - t) : C.ebit, B.nppe + B.nwcOp + B.otherLTA),
+      effRate: div(C.interestRecurring, (b.BS[0].debt + B.debt) / 2) };
   }
 
+  /* ---------------- Short-term asset management ---------------- */
   function peerRatios(peer) {
-    var s = peer.series, i = 0;
-    var cogsYear = i, cogs = s.cogs[i], estimated = false;
-    if (cogs === null || cogs === undefined) {
-      for (var k = 1; k < peer.years.length; k++) if (s.cogs[k]) { cogs = s.cogs[k] / s.revenue[k] * s.revenue[i]; cogsYear = k; estimated = true; break; }
-    }
-    var S = s.revenue[i];
-    var dso = s.ar[i] / (S / 365), dio = cogs ? s.inv[i] / (cogs / 365) : null, dpo = cogs ? s.ap[i] / (cogs / 365) : null;
-    return {
-      year: peer.years[i], cogsEstimated: estimated, cogsFrom: peer.years[cogsYear],
-      dso: dso, dio: dio, dpo: dpo, ccc: dio !== null ? dio + dso - dpo : null,
-      invTurn: cogs ? cogs / s.inv[i] : null, arTurn: S / s.ar[i], apTurn: cogs ? cogs / s.ap[i] : null,
-      current: s.ca[i] / s.cl[i], quick: (s.ca[i] - s.inv[i]) / s.cl[i], cashRatio: s.cash[i] / s.cl[i]
-    };
+    var p = peer || DEFAULT_PEER;
+    var dso = p.ar / p.revenue * 365, dio = p.inv / p.cogs * 365, dpo = p.ap / p.cogs * 365;
+    return { name: p.name, dso: dso, dio: dio, dpo: dpo, ccc: dso + dio - dpo };
   }
-
-  function monthlyTrend(parsed) {
-    return parsed.bs.periods.map(function (p) {
-      var b = p.buckets;
-      return { label: p.label, cash: b.cash, ar: b.ar, inv: b.inv, ap: b.ap, ca: p.totals.CA, cl: p.totals.CL };
+  function wcRatios(b) {
+    return [0, 1].map(function (k) {
+      var h = b.H[k], s = b.BS[k], site = b.site ? b.site[k] : null;
+      var dso = s.ar / h.revenue * 365, dio = s.inv / h.cogs * 365, dpo = s.ap / h.cogs * 365;
+      var dpoSite = site && site.ap !== null ? site.ap / h.cogs * 365 : null;
+      return { fy: h.fy, dso: dso, dio: dio, dpo: dpo, ccc: dso + dio - dpo, dpoSite: dpoSite, cccSite: dpoSite !== null ? dso + dio - dpoSite : null,
+        defRevDays: s.defRev / h.revenue * 365, dailySales: h.revenue / 365, dailyCogs: h.cogs / 365,
+        current: (s.tca) / (s.ap + s.cc + s.accrued + s.defRev), nwcOp: s.nwcOp, apSite: site ? site.ap : null };
     });
   }
+  function wcTargets(r, t, k) {
+    var cDSO = (r.dso - t.dso) * r.dailySales, cDIO = (r.dio - t.dio) * r.dailyCogs;
+    var dpoNow = t.dpoBasis === 'site' && r.dpoSite !== null ? r.dpoSite : r.dpo;
+    var cDPO = (t.dpo - dpoNow) * r.dailyCogs;
+    var total = cDSO + cDIO + cDPO;
+    return { cDSO: cDSO, cDIO: cDIO, cDPO: cDPO, total: total, annual: total * k, dpoNow: dpoNow,
+      cccNow: r.dso + r.dio - dpoNow, cccTarget: t.dso + t.dio - t.dpo };
+  }
+  function creditPolicy(cp, k) {
+    var newSales = cp.sales * (1 + cp.lift);
+    var arOld = cp.sales * cp.curDays / 365, arNew = newSales * cp.newDays / 365;
+    var dAR = arNew - arOld;
+    var contrib = cp.sales * cp.lift * (1 - cp.vcr);
+    var carrying = dAR * cp.vcr * k;
+    var bad = newSales * cp.badNew - cp.sales * cp.badOld;
+    var disc = newSales * cp.discTake * cp.disc;
+    return { newSales: newSales, arOld: arOld, arNew: arNew, dAR: dAR, contrib: contrib, carrying: carrying, bad: bad, disc: disc,
+      net: contrib - carrying - bad - disc };
+  }
 
-  function fmtM(v) { return (v < 0 ? '-' : '') + '$' + (Math.abs(v) / 1e6).toFixed(2) + 'M'; }
-
-  global.CCModel = {
-    DEFAULT_PEER: DEFAULT_PEER, MARKET: MARKET, buildBase: buildBase, wacc: wacc, peerWacc: peerWacc,
-    defaultAssumptions: defaultAssumptions, forecast: forecast, wcRatios: wcRatios, peerRatios: peerRatios, monthlyTrend: monthlyTrend
-  };
-})(window);
+  global.CCModel = { MARKET: MARKET, DEFAULT_PEER: DEFAULT_PEER, buildBase: buildBase, histCashFlow: histCashFlow, defaultAssumptions: defaultAssumptions,
+    forecast: forecast, ytm: ytm, wacc: wacc, peerRatios: peerRatios, wcRatios: wcRatios, wcTargets: wcTargets, creditPolicy: creditPolicy };
+})(typeof window !== 'undefined' ? window : globalThis);

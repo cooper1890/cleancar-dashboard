@@ -117,3 +117,9 @@ summary .r { font-variant-numeric: tabular-nums; color: var(--text-2); }
   .tv { font-size: 1.25rem; }
   .fin td:first-child { min-width: 160px; }
 }
+
+/* Site workbook additions */
+.field select { max-width: 190px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2); color: var(--text); font: inherit; font-weight: 500; }
+.tbl tr.sec td { font-weight: 700; color: var(--text-2); text-transform: uppercase; font-size: .72rem; letter-spacing: .04em; padding-top: 14px; }
+.comp { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 8px; }
+.comp .check { margin-top: 4px; }

@@ -1,5 +1,7 @@
-/* Workbook parsing. Everything is located by label and header pattern, never by fixed cell,
-   so next year's export in the same layout parses the same way. Runs entirely in the browser. */
+/* Workbook parsing for a CleanCar site workbook ("CleanCar - <Site> - Site Financials FYxxxx-FYyyyy.xlsx").
+   Every sheet, column and row is found by its title, header text or row label, never by a fixed cell,
+   so next year's workbook in the same layout (new years, extra or missing account rows) parses the same way.
+   Runs entirely in the browser: the workbook is read from a local File object and never leaves the device. */
 (function (global) {
   'use strict';
 
@@ -13,343 +15,284 @@
     if (s === '' || s === '-' || s === '—' || s === '–' || /^#/.test(s)) return null;
     var neg = /^\(.*\)$/.test(s);
     s = s.replace(/[()$,\s]/g, '');
+    if (!/^-?[\d.]+(e-?\d+)?%?$/i.test(s)) return null;
     var n = parseFloat(s);
     if (!isFinite(n)) return null;
+    if (/%$/.test(s)) n = n / 100;
     return neg ? -n : n;
   }
-
   function text(v) {
     if (v === null || v === undefined) return '';
-    return String(v).replace(/ /g, ' ').trim();
+    if (v instanceof Date) return (v.getMonth() + 1) + '/' + v.getDate() + '/' + v.getFullYear();
+    return String(v).replace(/ /g, ' ').replace(/\s+/g, ' ').trim();
   }
-
-  // Strip NetSuite account numbers ("12102 - Huntington") and "Total - " prefixes.
+  // "Total - 41010 - Exterior Only Revenue" -> "total exterior only revenue"; "xx100000 - Total Car Count" -> "total car count"
+  var ACCT_RE = /^(total\s*-\s*)?((?:[a-z]{1,2})?\d{3,8})\s*-\s*(.*)$/i;
   function norm(label) {
     var s = text(label).toLowerCase();
+    var m = ACCT_RE.exec(s);
+    if (m) s = (m[1] ? 'total ' : '') + m[3];
     s = s.replace(/^total\s*-\s*/, 'total ');
-    s = s.replace(/^(total\s+)?\d{3,6}\s*-\s*/, '$1');
     return s.replace(/\s+/g, ' ').trim();
   }
-  function isTotal(label) { return /^total\b/i.test(text(label)); }
-  function baseName(label) { return norm(label).replace(/^total\s+/, ''); }
-
-  function yearOf(v) {
-    if (v instanceof Date) return v.getFullYear();
-    if (typeof v === 'number' && v >= 1990 && v <= 2100 && Math.round(v) === v) return v;
-    var m = /^(?:fy\s*)?((?:19|20)\d{2})$/i.exec(text(v));
-    return m ? +m[1] : null;
+  function acctOf(label) { var m = ACCT_RE.exec(text(label)); return m ? m[2] : null; }
+  function rowsOf(ws) { return XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null, blankrows: true }); }
+  function lastYear(s) { var m = text(s).match(/(19|20)\d{2}/g); return m ? +m[m.length - 1] : null; }
+  function fyOf(d) { return d.getFullYear() + (d.getMonth() >= 9 ? 1 : 0); } // fiscal year ends Sep 30
+  function dateOf(v) {
+    if (v instanceof Date) return v;
+    var m = /^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/.exec(text(v));
+    if (m) { var y = +m[3]; if (y < 100) y += 2000; return new Date(y, +m[1] - 1, +m[2]); }
+    m = /^(\d{4})-(\d{2})-(\d{2})/.exec(text(v));
+    if (m) return new Date(+m[1], +m[2] - 1, +m[3]);
+    return null;
   }
-  function monthOf(v) {
-    if (v instanceof Date) return v.getMonth();
-    var s = text(v).toLowerCase().slice(0, 3);
-    var i = MONTHS.indexOf(s);
-    return i >= 0 && text(v).length <= 9 ? i : null;
+  function sheetTitle(rows) { for (var i = 0; i < Math.min(rows.length, 4); i++) if (rows[i] && text(rows[i][0])) return text(rows[i][0]); return ''; }
+  function isHidden(wb, n) {
+    var s = wb.Workbook && wb.Workbook.Sheets && wb.Workbook.Sheets.filter(function (x) { return x.name === n; })[0];
+    return !!(s && s.Hidden);
   }
-
-  function sheetRows(ws) {
-    return XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null, blankrows: true });
-  }
-
-  function findRow(rows, regex, startAt) {
-    for (var i = startAt || 0; i < rows.length; i++) {
-      if (rows[i] && regex.test(norm(rows[i][0]))) return i;
-    }
-    return -1;
-  }
-  function hasLabel(rows, regex) { return findRow(rows, regex) >= 0; }
-
-  function titleYear(rows, sheetName) {
-    for (var i = 0; i < Math.min(rows.length, 6); i++) {
-      var m = /\b((?:19|20)\d{2})\b/.exec(text(rows[i] && rows[i][0]));
-      if (m) return +m[1];
-    }
-    var m2 = /\b((?:19|20)\d{2})\b/.exec(sheetName);
-    return m2 ? +m2[1] : null;
-  }
-
-  // Find the header row: the first row (in the top 15) with >= minCount cells matching test().
-  function headerRow(rows, test, minCount) {
-    for (var i = 0; i < Math.min(rows.length, 15); i++) {
-      var r = rows[i] || [], cols = [];
-      for (var c = 1; c < r.length; c++) { var t = test(r[c]); if (t !== null) cols.push({ c: c, v: t }); }
-      if (cols.length >= minCount) return { row: i, cols: cols };
+  function findSheet(wb, cache, test) {
+    for (var i = 0; i < wb.SheetNames.length; i++) {
+      var n = wb.SheetNames[i];
+      if (test(cache[n], n)) return { name: n, rows: cache[n], hidden: isHidden(wb, n) };
     }
     return null;
   }
+  function anyLabel(rows, re) { return rows.some(function (r) { return r && re.test(norm(r[0])); }); }
+  function headerIndex(rows, re, maxRow) {
+    for (var i = 0; i < Math.min(rows.length, maxRow || 15); i++) {
+      var r = rows[i] || [];
+      for (var c = 0; c < r.length; c++) if (re.test(text(r[c]).toLowerCase())) return i;
+    }
+    return -1;
+  }
 
-  /* ---------------- Income statement (annual, multi-year) ---------------- */
-  var IS_LABELS = {
-    revenue: /^(total revenues?|total income|total sales|net sales|net revenues?)$/,
-    cogs: /^total cost of (goods sold|sales|revenues?)$/,
-    gp: /^gross profit$/,
-    opex: /^(total operating expenses|total expenses?)$/,
-    ebit: /^(net operating income|operating income|net ordinary income|income from operations)$/,
-    interestExp: /^interest expense$/,
-    interestInc: /^interest income/,
-    tax: /^(income tax(es)?|tax provision|provision for income taxes)$/,
-    ni: /^net income$/
-  };
-
-  function parseAnnualIS(rows) {
-    var hdr = headerRow(rows, yearOf, 2);
-    if (!hdr) return null;
-    var years = hdr.cols.map(function (x) { return x.v; });
-    if (new Set(years).size !== years.length) return null; // a monthly sheet, not a multi-year one
-    var out = { years: years, lines: {}, rowsUsed: {}, da: years.map(function () { return 0; }), daRows: [], other: {} };
-    Object.keys(IS_LABELS).forEach(function (k) {
-      var i = findRow(rows, IS_LABELS[k], hdr.row + 1);
-      out.rowsUsed[k] = i >= 0 ? { row: i + 1, label: text(rows[i][0]) } : null;
-      out.lines[k] = hdr.cols.map(function (h) { return i >= 0 ? (num(rows[i][h.c]) || 0) : null; });
+  /* ---------------- Income statement (two fiscal-year columns, GL-account rows) ---------------- */
+  function parseIS(sh) {
+    var rows = sh.rows, h = -1;
+    function isPeriodHeader(v) { var t = text(v).toLowerCase(); return lastYear(t) && !/%|change/.test(t); }
+    for (var i = 0; i < Math.min(rows.length, 15); i++) {
+      var r = rows[i] || [], n = 0;
+      for (var c = 1; c < r.length; c++) if (isPeriodHeader(r[c])) n++;
+      if (n >= 2) { h = i; break; }
+    }
+    if (h < 0) return null;
+    var cols = [];
+    (rows[h] || []).forEach(function (v, c) {
+      if (c > 0 && isPeriodHeader(v)) cols.push({ c: c, fy: lastYear(v), label: text(v).replace(/^(prior|current) year\s*/i, '') });
     });
-    // Depreciation & amortization: sum every non-total line that mentions it.
-    for (var i = hdr.row + 1; i < rows.length; i++) {
-      var lab = norm(rows[i] && rows[i][0]);
-      if (/depreciation|amortization/.test(lab) && !isTotal(rows[i][0]) && !/accumulated/.test(lab)) {
-        out.daRows.push({ row: i + 1, label: text(rows[i][0]) });
-        hdr.cols.forEach(function (h, j) { out.da[j] += Math.abs(num(rows[i][h.c]) || 0); });
+    cols.sort(function (a, b) { return a.fy - b.fy; });
+    cols = cols.slice(-2);
+    var lines = [], section = 'stat';
+    for (var j = h + 1; j < rows.length; j++) {
+      var r2 = rows[j] || [], lab = text(r2[0]);
+      if (!lab) continue;
+      var nl = norm(lab);
+      if (/^key operating metrics|^notes?:?$/.test(nl)) break;
+      if (/^income$/.test(nl)) section = 'income';
+      else if (/^cost of (sales|goods sold|revenue)$/.test(nl)) section = 'cogs';
+      else if (/^operating expenses$/.test(nl)) section = 'opex';
+      else if (/^general and administrative$/.test(nl)) section = 'ga';
+      else if (/^other income$/.test(nl)) section = 'otherinc';
+      else if (/^other expense$/.test(nl)) section = 'otherexp';
+      var vals = cols.map(function (x) { return num(r2[x.c]); });
+      lines.push({ row: j + 1, label: lab, name: nl, acct: acctOf(lab), total: /^total\b/i.test(lab), section: section,
+        vals: vals.map(function (v) { return v || 0; }), has: vals.some(function (v) { return v !== null; }) });
+    }
+    return { sheet: sh.name, cols: cols, lines: lines };
+  }
+
+  /* ---------------- Balance sheet (date columns, summarized lines) ---------------- */
+  var BS_MAP = [
+    ['cash', /^cash/, 'assets'], ['ar', /receivable/, 'assets'], ['inv', /inventor/, 'assets'], ['prepaid', /^prepaid/, 'assets'],
+    ['land', /^land\b/, 'assets'], ['bldg', /building/, 'assets'], ['equip', /equipment|signs|vehicles/, 'assets'], ['accDep', /accumulated depreciation/, 'assets'],
+    ['rou', /right-of-use|\brou\b/, 'assets'], ['deposits', /^deposits|other assets$/, 'assets'],
+    ['ap', /^accounts payable/, 'liab'], ['cc', /credit card/, 'liab'], ['accrued', /accrued/, 'liab'], ['defRev', /deferred revenue|prepaid washes/, 'liab'],
+    ['lease', /lease liabilit/, 'liab'], ['debt', /notes payable|long-term debt|loans? payable|^debt/, 'liab'],
+    ['owners', /owner|capital|draws|apic|paid-in/, 'equity'], ['re', /retained earnings/, 'equity'], ['homeOffice', /home office|intercompany funding|net investment/, 'equity']
+  ];
+  var BS_TOT = { tca: /^total current assets$/, nppe: /^net property/, toa: /^total other assets$/, ta: /^total assets$/,
+    tl: /^total liabilities$/, te: /^total (owners'? |members'? )?equity$/, tle: /^total liabilities (&|and) (owners'? |members'? )?equity$/ };
+  function parseBS(sh) {
+    var rows = sh.rows, h = -1, cols = [];
+    for (var i = 0; i < Math.min(rows.length, 15) && h < 0; i++) {
+      var r = rows[i] || [], found = [];
+      for (var c = 1; c < r.length; c++) { var d = dateOf(r[c]); if (d) found.push({ c: c, date: d, fy: fyOf(d), label: text(r[c]) }); }
+      if (found.length >= 2) { h = i; cols = found; }
+    }
+    if (h < 0) return null;
+    cols.sort(function (a, b) { return a.date - b.date; });
+    cols = cols.slice(-2);
+    var section = 'assets', periods = cols.map(function () { return { lines: {}, totals: {}, other: { assets: 0, liab: 0, equity: 0 } }; }), unknown = [];
+    for (var j = h + 1; j < rows.length; j++) {
+      var r2 = rows[j] || [], lab = text(r2[0]), nl = lab.toLowerCase().replace(/^less:\s*/, '');
+      if (!lab) continue;
+      if (/^notes?:?$/.test(nl)) break;
+      if (/^liabilities\b/.test(nl) && !/equity/.test(nl)) section = 'liab';
+      if (/^(owners'? |members'? )?equity$/.test(nl)) section = 'equity';
+      var vals = cols.map(function (x) { return num(r2[x.c]); });
+      if (!vals.some(function (v) { return v !== null; })) continue;
+      var tot = Object.keys(BS_TOT).filter(function (k) { return BS_TOT[k].test(nl); })[0];
+      if (tot) { periods.forEach(function (p, k) { p.totals[tot] = vals[k] || 0; }); if (tot === 'tl') section = 'equity'; continue; }
+      if (/^total\b|^net\b/.test(nl)) continue;
+      var key = null;
+      for (var m = 0; m < BS_MAP.length; m++) if (BS_MAP[m][1].test(nl) && BS_MAP[m][2] === section) { key = BS_MAP[m][0]; break; }
+      if (!key) unknown.push(lab + ' (' + section + ')');
+      periods.forEach(function (p, k) {
+        var v = vals[k] || 0;
+        if (key) p.lines[key] = (p.lines[key] || 0) + v; else p.other[section] += v;
+      });
+    }
+    return { sheet: sh.name, cols: cols, periods: periods, unknown: unknown };
+  }
+
+  /* ---------------- Monthly car counts and unlimited passes ---------------- */
+  function parseCounts(sh) {
+    var rows = sh.rows, h = headerIndex(rows, /^site car count/, 12);
+    if (h < 0) return null;
+    var hdr = (rows[h] || []).map(function (v) { return text(v).toLowerCase(); });
+    function col(re) { for (var c = 0; c < hdr.length; c++) if (re.test(hdr[c])) return c; return -1; }
+    var cM = col(/^month/), cCars = col(/site car count/), cCoCars = col(/company car count/), cPass = col(/site unlimited/), cCoPass = col(/company unlimited/);
+    if (cM < 0) cM = 0;
+    if (cCars < 0) return null;
+    var months = [];
+    for (var j = h + 1; j < rows.length; j++) {
+      var r = rows[j] || [], v = r[cM], mi = null, yr = null;
+      if (v instanceof Date) { mi = v.getMonth(); yr = v.getFullYear(); }
+      else { var m = /^([a-z]{3})[a-z]*\.?[\s\-']*(\d{2,4})$/i.exec(text(v)); if (m && MONTHS.indexOf(m[1].toLowerCase()) >= 0) { mi = MONTHS.indexOf(m[1].toLowerCase()); yr = +m[2]; if (yr < 100) yr += 2000; } }
+      if (mi === null || num(r[cCars]) === null) continue;
+      months.push({ label: MONTHS[mi].charAt(0).toUpperCase() + MONTHS[mi].slice(1) + ' ' + yr, month: mi, year: yr, fy: yr + (mi >= 9 ? 1 : 0),
+        cars: num(r[cCars]), coCars: cCoCars >= 0 ? num(r[cCoCars]) : null, passes: cPass >= 0 ? num(r[cPass]) : null, coPasses: cCoPass >= 0 ? num(r[cCoPass]) : null });
+    }
+    return months.length ? { sheet: sh.name, months: months } : null;
+  }
+
+  /* ---------------- Allocation support (balance-sheet allocation %) ---------------- */
+  function parseAllocation(sh) {
+    var rows = sh.rows, out = { sheet: sh.name, bsShare: {} }, dates = null;
+    for (var j = 0; j < rows.length; j++) {
+      var r = rows[j] || [];
+      var ds = r.map(function (v, c) { var d = c > 0 ? dateOf(v) : null; return d ? { c: c, d: d } : null; }).filter(Boolean);
+      if (ds.length >= 2 && !dates) dates = ds;
+      if (dates && /^site share of (total store )?fixed assets|balance sheet allocation %/i.test(text(r[0]))) {
+        dates.forEach(function (x) { var v = num(r[x.c]); if (v !== null) out.bsShare[fyOf(x.d)] = v; });
       }
     }
-    // Derive missing pieces where possible.
-    var L = out.lines;
-    years.forEach(function (_, j) {
-      if (L.gp[j] === null && L.revenue[j] !== null && L.cogs[j] !== null) L.gp[j] = L.revenue[j] - L.cogs[j];
-      if (L.ebit[j] === null && L.gp[j] !== null && L.opex[j] !== null) L.ebit[j] = L.gp[j] - L.opex[j];
-      if (L.interestExp[j] !== null) L.interestExp[j] = Math.abs(L.interestExp[j]);
-      if (L.tax[j] !== null) L.tax[j] = Math.abs(L.tax[j]);
-    });
     return out;
   }
 
-  /* ---------------- Monthly income statement (optional, for seasonality) ---------------- */
-  function parseMonthlyIS(rows) {
-    var hdr = headerRow(rows, function (v) { return v instanceof Date ? v.getMonth() : monthOf(v); }, 6);
-    if (!hdr) return null;
-    var cols = hdr.cols.slice(0, 12);
-    function line(re) {
-      var i = findRow(rows, re, hdr.row + 1);
-      return i < 0 ? null : cols.map(function (h) { return num(rows[i][h.c]) || 0; });
-    }
-    return {
-      months: cols.map(function (h) { return MONTHS[h.v]; }),
-      revenue: line(/^(total income|total revenues?)$/),
-      cogs: line(/^total cost of (sales|goods sold)$/),
-      ni: line(/^net income$/)
-    };
-  }
-
-  /* ---------------- Balance sheet ---------------- */
-  var SECTION_HEADERS = [
-    { re: /^current assets$/, sec: 'CA' },
-    { re: /^(fixed assets|property,? plant (and|&) equipment)$/, sec: 'FA' },
-    { re: /^(other assets|other long[- ]term assets|non-?current assets)$/, sec: 'OA' },
-    { re: /^current liabilities$/, sec: 'CL' },
-    { re: /^(long[- ]term liabilities|non-?current liabilities)$/, sec: 'LTL' },
-    { re: /^(equity|owners'? equity|members'? equity|stockholders'? equity)$/, sec: 'EQ' }
-  ];
-  var BS_TOTALS = {
-    CA: /^total current assets$/, FA: /^total fixed assets$/, OA: /^total other assets$/,
-    TA: /^total assets$/, CL: /^total current liabilities$/, LTL: /^total long[- ]term liabilities$/,
-    TL: /^total liabilities$/, EQ: /^total equity$/, TLE: /^total liabilities (&|and) (equity|capital)$/
-  };
-
-  // Map one leaf account to a model bucket using its own label and its parent groups.
-  function classify(sec, label, path) {
-    var l = norm(label), p = path.map(norm).join(' / ') + ' / ' + l;
-    if (sec === 'CA') {
-      if (/intercompany|loan to|due from|related/.test(p)) return 'relRec';
-      if (/(^| \/ )bank( |$)|bank accounts|petty cash|undeposited|cash on hand|money market|^cash$|checking|savings/.test(p)) return 'cash';
-      if (/\bdit\b|deposits? in transit|merchant|credit card/.test(l)) return 'ar';
-      if (/receivable/.test(p)) return 'ar';
-      if (/inventor/.test(p)) return 'inv';
-      return 'otherCA';
-    }
-    if (sec === 'FA') return /accumulated depreciation/.test(l) ? 'accDep' : 'grossFA';
-    if (sec === 'OA') return /rou|right[- ]of[- ]use/.test(p) ? 'rou' : 'otherLTA';
-    if (sec === 'CL' || sec === 'LTL') {
-      if (/intercompany|due to/.test(l)) return 'relPay';
-      if (/lease liabilit/.test(l)) return 'lease';
-      if (/accounts payable$/.test(l)) return 'ap';
-      if (/deferred revenue|prepaid|gift card|washbook/.test(p) && sec === 'CL') return 'defRev';
-      if (/loan|note(s)? payable|line of credit|tranche|term debt|mortgage|borrowing/.test(l)) return 'debt';
-      return sec === 'CL' ? 'accrued' : 'otherLTL';
-    }
-    return 'equity';
-  }
-
-  var BUCKET_SECTION = {
-    cash: 'CA', ar: 'CA', relRec: 'CA', inv: 'CA', otherCA: 'CA',
-    grossFA: 'FA', accDep: 'FA', rou: 'OA', otherLTA: 'OA',
-    ap: 'CL', accrued: 'CL', defRev: 'CL', relPay: 'L', lease: 'L', debt: 'L', otherLTL: 'LTL', equity: 'EQ'
-  };
-
-  // Parse one column of a balance sheet into buckets, with a reconciliation to the reported totals.
-  function parseBSColumn(rows, startRow, col, dataCols) {
-    var stack = [], sec = null, leaves = [], totals = {}, subGaps = [];
-    function anyValue(r) { return dataCols.some(function (c) { return num(r[c]) !== null; }); }
-    function low(v) { return text(v).toLowerCase(); }
-    function labels() { return stack.map(function (g) { return g.label; }); }
-    for (var i = startRow; i < rows.length; i++) {
-      var r = rows[i] || [], raw = r[0], l = norm(raw), rl = low(raw);
-      if (!l) continue;
-      var s = SECTION_HEADERS.filter(function (h) { return h.re.test(l); })[0];
-      if (s && !anyValue(r)) { sec = s.sec; stack = []; continue; }
-      if (isTotal(raw)) {
-        // Later matches win (e.g. "Total Equity" after the "Total - Equity" subgroup).
-        Object.keys(BS_TOTALS).forEach(function (k) { if (BS_TOTALS[k].test(l)) totals[k] = num(r[col]) || 0; });
-        var bn = baseName(raw);
-        for (var k = stack.length - 1; k >= 0; k--) {
-          if (norm(stack[k].label) === bn) {
-            var g = stack[k]; stack.length = k;
-            // A subtotal that differs from its itemized accounts: the export left the parent's own balance out.
-            var sub = num(r[col]);
-            if (sub !== null && sec) {
-              var sum = leaves.slice(g.start).reduce(function (a, x) { return a + x.v; }, 0);
-              var gap = sub - sum;
-              if (Math.abs(gap) > 1.5) {
-                var path = labels();
-                leaves.push({ row: i + 1, label: g.label + ' (not itemized in the export)', path: path, sec: sec, bucket: classify(sec, g.label, path), v: gap, synthetic: true });
-                subGaps.push({ group: g.label, subtotal: sub, itemized: sum, gap: gap });
-              }
-            }
-            break;
-          }
-        }
-        continue;
-      }
-      if (/^(net income|retained earnings)$/.test(l) && sec === 'EQ') { leaves.push({ row: i + 1, label: text(raw), path: [], sec: sec, bucket: 'equity', v: num(r[col]) || 0 }); continue; }
-      var next = rows[i + 1] ? low(rows[i + 1][0]) : null;
-      var top = stack.length ? low(stack[stack.length - 1].label) : null;
-      if (!anyValue(r)) { if (top !== rl) stack.push({ label: text(raw), start: leaves.length }); continue; }
-      if (next === rl && top !== rl) { stack.push({ label: text(raw), start: leaves.length }); continue; } // parent row repeated as its own child
-      if (!sec) continue;
-      leaves.push({ row: i + 1, label: text(raw), path: labels(), sec: sec, bucket: classify(sec, raw, labels()), v: num(r[col]) || 0 });
-    }
-    var b = {};
-    Object.keys(BUCKET_SECTION).forEach(function (k) { b[k] = 0; });
-    leaves.forEach(function (x) { b[x.bucket] += x.v; });
-
-    // Reconcile each section to its reported total; any gap goes to that section's "other" bucket.
-    var recon = [];
-    function fix(secKey, buckets, otherBucket, label) {
-      if (totals[secKey] === undefined) return;
-      var sum = buckets.reduce(function (a, k) { return a + leaves.filter(function (x) { return x.sec === secKey && x.bucket === k; }).reduce(function (s, x) { return s + x.v; }, 0); }, 0);
-      var gap = totals[secKey] - sum;
-      if (Math.abs(gap) > 1.5) { b[otherBucket] += gap; recon.push({ section: label, reported: totals[secKey], sumOfAccounts: sum, gap: gap, putIn: otherBucket }); }
-    }
-    fix('CA', ['cash', 'ar', 'relRec', 'inv', 'otherCA'], 'otherCA', 'Current assets');
-    fix('FA', ['grossFA', 'accDep'], 'grossFA', 'Fixed assets');
-    fix('OA', ['rou', 'otherLTA'], 'otherLTA', 'Other assets');
-    fix('CL', ['ap', 'accrued', 'defRev', 'relPay', 'lease', 'debt'], 'accrued', 'Current liabilities');
-    fix('LTL', ['relPay', 'lease', 'debt', 'otherLTL'], 'otherLTL', 'Long-term liabilities');
-    if (totals.EQ !== undefined) b.equity = totals.EQ;
-
-    var TA = totals.TA !== undefined ? totals.TA : b.cash + b.ar + b.relRec + b.inv + b.otherCA + b.grossFA + b.accDep + b.rou + b.otherLTA;
-    var TLE = totals.TLE !== undefined ? totals.TLE : null;
-    return { buckets: b, leaves: leaves, totals: totals, recon: recon, subGaps: subGaps, TA: TA, TLE: TLE };
-  }
-
-  function parseBS(rows, sheetName) {
-    // Monthly layout (Jan..Dec) preferred; otherwise year/date columns.
-    var hdr = headerRow(rows, function (v) { return v instanceof Date ? null : monthOf(v); }, 3);
-    var kind = 'monthly';
-    if (!hdr) { hdr = headerRow(rows, yearOf, 1); kind = 'annual'; }
-    if (!hdr) return null;
-    var dataCols = hdr.cols.map(function (h) { return h.c; });
-    var taRow = findRow(rows, BS_TOTALS.TA, hdr.row + 1);
-    var cols = hdr.cols.filter(function (h) { return taRow < 0 || num(rows[taRow][h.c]) !== null; });
-    if (!cols.length) return null;
-    var yr = kind === 'monthly' ? titleYear(rows, sheetName) : null;
-    var periods = cols.map(function (h) {
-      var p = parseBSColumn(rows, hdr.row + 1, h.c, dataCols);
-      p.label = kind === 'monthly' ? MONTHS[h.v].charAt(0).toUpperCase() + MONTHS[h.v].slice(1) : String(h.v);
-      p.col = XLSX.utils.encode_col(h.c);
-      p.year = kind === 'monthly' ? yr : h.v;
-      return p;
+  /* ---------------- Hidden GL detail: Data_PL and Data_BS ---------------- */
+  function parseDataPL(sh) {
+    var rows = sh.rows, h = headerIndex(rows, /^treatment$/, 10);
+    if (h < 0) return null;
+    var hdr = (rows[h] || []).map(function (v) { return text(v).toLowerCase(); });
+    var site = [], alloc = [], cT = -1, cA = -1, cN = -1;
+    hdr.forEach(function (t, c) {
+      if (/^site\b/.test(t)) site.push(c);
+      else if (/^allocated\b/.test(t)) alloc.push(c);
+      else if (/^treatment/.test(t)) cT = c;
+      else if (/^account$/.test(t)) cA = c;
+      else if (/account name/.test(t)) cN = c;
     });
-    return { kind: kind, year: kind === 'monthly' ? yr : periods[periods.length - 1].year, periods: periods };
+    if (site.length < 2 || alloc.length < 2) return null;
+    site = site.slice(-2); alloc = alloc.slice(-2);
+    var out = { sheet: sh.name, site: [0, 0], alloc: [0, 0], allocBy: {}, rows: 0 };
+    for (var j = h + 1; j < rows.length; j++) {
+      var r = rows[j] || [], tr = cT >= 0 ? text(r[cT]) : 'Included';
+      if (num(r[site[0]]) === null && num(r[alloc[0]]) === null) continue;
+      if (!/^included/i.test(tr)) continue;
+      out.rows++;
+      var acct = cA >= 0 ? text(r[cA]) : '', nm = cN >= 0 ? text(r[cN]) : '';
+      var g = /interest|debt extinguish/i.test(nm) || /^803/.test(acct) ? 'Interest on company debt (Tranche A/B, other)'
+        : /depreciation/i.test(nm) ? 'Depreciation of company assets' : 'Other company overhead (G&A, legal, rent, etc.)';
+      out.allocBy[g] = out.allocBy[g] || [0, 0];
+      for (var k = 0; k < 2; k++) {
+        var s = num(r[site[k]]) || 0, a = num(r[alloc[k]]) || 0;
+        out.site[k] += s; out.alloc[k] += a; out.allocBy[g][k] += a;
+      }
+    }
+    return out;
+  }
+  function parseDataBS(sh) {
+    var rows = sh.rows, h = headerIndex(rows, /balance sheet line/, 10);
+    if (h < 0) return null;
+    var hdr = (rows[h] || []).map(function (v) { return text(v).toLowerCase(); });
+    var cL = -1, site = [], pool = [];
+    hdr.forEach(function (t, c) { if (/balance sheet line/.test(t)) cL = c; else if (/^site\b/.test(t)) site.push(c); else if (/pool/.test(t)) pool.push(c); });
+    if (cL < 0 || site.length < 2) return null;
+    site = site.slice(-2); pool = pool.slice(-2);
+    var byLine = {};
+    for (var j = h + 1; j < rows.length; j++) {
+      var r = rows[j] || [], line = text(r[cL]).toLowerCase();
+      if (!line) continue;
+      var e = byLine[line] = byLine[line] || { site: [0, 0], pool: [0, 0] };
+      for (var k = 0; k < 2; k++) { e.site[k] += num(r[site[k]]) || 0; if (pool.length > k) e.pool[k] += num(r[pool[k]]) || 0; }
+    }
+    return { sheet: sh.name, byLine: byLine };
   }
 
-  /* ---------------- Peer workbook (Mister Car Wash style export) ---------------- */
+  /* ---------------- Peer workbook (Mister Car Wash export), optional ---------------- */
   function peerYear(v) {
-    // That export's year headers were read as dates: "2025" became 25-Dec-2026, so the day holds the year.
-    if (v instanceof Date) return v.getMonth() === 11 && v.getDate() <= 99 ? 2000 + v.getDate() : v.getFullYear();
-    return yearOf(v);
+    // That export's year headers were read as dates ("2025" became 25-Dec), so the day holds the year.
+    if (v instanceof Date) return v.getMonth() === 11 ? 2000 + v.getDate() : v.getFullYear();
+    if (typeof v === 'number' && v >= 1990 && v <= 2100 && Math.round(v) === v) return v;
+    var m = /^(?:fy\s*)?((?:19|20)\d{2})$/i.exec(text(v)); return m ? +m[1] : null;
   }
   function parsePeer(wb) {
-    var data = {}, years = null, ratios = {};
+    var data = {}, years = null;
     wb.SheetNames.forEach(function (n) {
-      var rows = sheetRows(wb.Sheets[n]);
-      var hdr = headerRow(rows, peerYear, 2);
-      if (!hdr) return;
-      if (!years) years = hdr.cols.map(function (h) { return peerYear(rows[hdr.row][h.c]); });
-      for (var i = 0; i < rows.length; i++) {
-        var lab = text(rows[i] && rows[i][0]);
-        if (!lab || i === hdr.row) continue;
-        if (/fiscal year ends/i.test(lab)) continue;
-        var key = lab.toLowerCase();
-        if (data[key]) continue;
-        data[key] = hdr.cols.map(function (h) { return num(rows[i][h.c]); });
+      var rows = rowsOf(wb.Sheets[n]);
+      for (var i = 0; i < Math.min(rows.length, 10); i++) {
+        var r = rows[i] || [], ys = [];
+        for (var c = 1; c < r.length; c++) { var y = peerYear(r[c]); if (y) ys.push({ c: c, y: y }); }
+        if (ys.length >= 2) {
+          if (!years) years = ys.map(function (x) { return x.y; });
+          for (var j = i + 1; j < rows.length; j++) {
+            var lab = text(rows[j] && rows[j][0]).toLowerCase();
+            if (!lab || data[lab]) continue;
+            data[lab] = ys.map(function (x) { return num(rows[j][x.c]); });
+          }
+          break;
+        }
       }
     });
     if (!years) return null;
     function get(re) { var k = Object.keys(data).filter(function (x) { return re.test(x); })[0]; return k ? data[k] : null; }
-    var peer = { years: years, unit: 'millions', series: {} };
-    var map = {
-      revenue: /^total revenue$/, cogs: /^cost of revenue$/, ebit: /^operating income/, interest: /^interest expense/,
-      pretax: /^pretax income$/, tax: /^tax provision$/, ni: /^net income/, cash: /^cash cash equivalents/,
-      ar: /^accounts receivable$/, inv: /^inventory$/, ca: /^current assets$/, ap: /^accounts payable$/,
-      cl: /^current liabilities$/, ta: /^total assets$/, equity: /^stockholders equity$/,
-      ltDebt: /^long term debt and capital lease obligation$/, stDebt: /^current debt and capital lease obligation$/, prepaid: /^prepaid assets$/
-    };
+    var map = { revenue: /^total revenue$/, cogs: /^cost of revenue$/, ar: /^accounts receivable$/, inv: /^inventory$/, ap: /^accounts payable$/ };
+    var peer = { years: years, series: {}, name: 'Mister Car Wash (MCW), uploaded file' };
     Object.keys(map).forEach(function (k) { peer.series[k] = get(map[k]); });
-    if (!peer.series.revenue || !peer.series.ta) return null;
-    return peer;
+    return peer.series.revenue && peer.series.ar ? peer : null;
   }
 
   /* ---------------- Top level ---------------- */
   function parseWorkbook(wb, fileName) {
-    var res = { fileName: fileName, is: null, isSheet: null, bs: null, bsSheet: null, monthly: null, monthlySheet: null, peer: null, warnings: [], notes: [] };
-    var bsCandidates = [];
-    var peerLike = wb.SheetNames.some(function (n) {
-      var rows = sheetRows(wb.Sheets[n]);
-      return rows.some(function (r) { return r && /fiscal year ends|^stockholders'? equity$|^net income common stockholders$/i.test(text(r[0])); });
-    });
-    if (peerLike) {
-      var pp = parsePeer(wb);
-      if (pp) { res.peer = pp; return res; }
-    }
-    wb.SheetNames.forEach(function (n) {
-      var rows = sheetRows(wb.Sheets[n]);
-      var isBS = hasLabel(rows, BS_TOTALS.TA);
-      var isIS = hasLabel(rows, /^net income$/) && (hasLabel(rows, /^gross profit$/) || hasLabel(rows, IS_LABELS.revenue));
-      if (isBS) { var b = parseBS(rows, n); if (b) bsCandidates.push({ name: n, bs: b }); return; }
-      if (isIS) {
-        var a = parseAnnualIS(rows);
-        if (a && a.years.length >= 2 && (!res.is || a.years.length > res.is.years.length)) { res.is = a; res.isSheet = n; return; }
-        var m = parseMonthlyIS(rows);
-        if (m && m.revenue && !res.monthly) { res.monthly = m; res.monthlySheet = n; m.year = titleYear(rows, n); }
-      }
-    });
-    // Prefer a monthly balance sheet that balances; fall back to annual.
-    bsCandidates.sort(function (x, y) {
-      function score(c) {
-        var last = c.bs.periods[c.bs.periods.length - 1];
-        var balances = last.TLE !== null && Math.abs(last.TA - last.TLE) < 1;
-        return (balances ? 10 : 0) + (c.bs.kind === 'monthly' ? 5 : 0) + (c.bs.year || 0) / 10000;
-      }
-      return score(y) - score(x);
-    });
-    if (bsCandidates.length) {
-      res.bs = bsCandidates[0].bs; res.bsSheet = bsCandidates[0].name;
-      bsCandidates.slice(1).forEach(function (c) {
-        var last = c.bs.periods[c.bs.periods.length - 1];
-        if (last.TLE !== null && Math.abs(last.TA - last.TLE) > 1) res.notes.push('Sheet "' + c.name + '" was skipped because it does not balance (assets minus liabilities and equity = ' + Math.round(last.TA - last.TLE).toLocaleString() + ').');
-      });
-    }
-    if (!res.is) res.warnings.push('No multi-year income statement was found (a sheet with year columns and a "Net Income" row).');
-    if (!res.bs) res.warnings.push('No balance sheet was found (a sheet with a "Total Assets" row).');
+    var res = { fileName: fileName, warnings: [], sheets: {} }, cache = {};
+    wb.SheetNames.forEach(function (n) { cache[n] = rowsOf(wb.Sheets[n]); });
+    var peerLike = wb.SheetNames.some(function (n) { return cache[n].some(function (r) { return r && /fiscal year ends|^stockholders'? equity$/i.test(text(r[0])); }); });
+    if (peerLike) { var pp = parsePeer(wb); if (pp) { res.peer = pp; return res; } }
+
+    var isSh = findSheet(wb, cache, function (rows) { return anyLabel(rows, /^net income$/) && anyLabel(rows, /^gross profit$|^total income$/); });
+    var bsSh = findSheet(wb, cache, function (rows) { return anyLabel(rows, /^total assets$/) && anyLabel(rows, /^total liabilities (&|and)/); });
+    var ccSh = findSheet(wb, cache, function (rows) { return headerIndex(rows, /^site car count/, 12) >= 0; });
+    var alSh = findSheet(wb, cache, function (rows) { return rows.some(function (r) { return r && /^site share of (total store )?fixed assets/i.test(text(r[0])); }); });
+    var plSh = findSheet(wb, cache, function (rows) { return headerIndex(rows, /^allocated/, 10) >= 0 && headerIndex(rows, /^treatment$/, 10) >= 0; });
+    var dbSh = findSheet(wb, cache, function (rows) { return headerIndex(rows, /balance sheet line/, 10) >= 0; });
+
+    if (isSh) res.is = parseIS(isSh);
+    if (bsSh) res.bs = parseBS(bsSh);
+    if (ccSh) res.counts = parseCounts(ccSh);
+    if (alSh) res.alloc = parseAllocation(alSh);
+    if (plSh) res.dataPL = parseDataPL(plSh);
+    if (dbSh) res.dataBS = parseDataBS(dbSh);
+    res.title = isSh ? sheetTitle(isSh.rows).replace(/\s*-\s*income statement$/i, '') : fileName;
+    res.subtitle = isSh && isSh.rows[1] ? text(isSh.rows[1][0]) : '';
+    if (!res.is) res.warnings.push('No income statement found (a sheet with "Gross Profit" and "Net Income" rows and two fiscal-year columns).');
+    if (!res.bs) res.warnings.push('No balance sheet found (a sheet with "TOTAL ASSETS" and "TOTAL LIABILITIES & EQUITY" rows and two date columns).');
+    res.sheets = { is: isSh && isSh.name, bs: bsSh && bsSh.name, counts: ccSh && ccSh.name, alloc: alSh && alSh.name,
+      dataPL: plSh && (plSh.name + (plSh.hidden ? ' (hidden)' : '')), dataBS: dbSh && (dbSh.name + (dbSh.hidden ? ' (hidden)' : '')) };
     return res;
   }
 
-  global.CCParse = { parseWorkbook: parseWorkbook, norm: norm, num: num, MONTHS: MONTHS };
-})(window);
+  global.CCParse = { parseWorkbook: parseWorkbook, norm: norm, num: num };
+})(typeof window !== 'undefined' ? window : globalThis);

@@ -1,7 +1,7 @@
 // CleanCar dashboard service worker.
 // Caches the app's own files so it loads offline. It never sees workbook data:
 // files are read with FileReader in the page and are never fetched or uploaded.
-const VERSION = 'v1';
+const VERSION = 'v2';
 const CACHE = 'cleancar-' + VERSION;
 const CORE = ['./', './index.html', './manifest.webmanifest', './pwa.js',
   './icons/icon-192.png', './icons/icon-512.png'];
