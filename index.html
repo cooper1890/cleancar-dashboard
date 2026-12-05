@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; form-action 'none'; base-uri 'self'">
+<title>CleanCar Finance Dashboard</title>
+<meta name="description" content="Financial statement analysis for CleanCar: cost of capital, forecast statements with an EFN plug, and short-term asset management. Runs entirely in your browser.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="theme-color" content="#0b5cab">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="stylesheet" href="app.css">
+<script src="pwa.js" defer></script>
+<script src="vendor/xlsx.full.min.js" defer></script>
+<script src="vendor/chart.umd.min.js" defer></script>
+<script src="js/parse.js" defer></script>
+<script src="js/model.js" defer></script>
+<script src="js/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">CC</span>
+    <div>
+      <h1>CleanCar Finance Dashboard</h1>
+      <p class="sub" id="fileLine">No workbook loaded</p>
+    </div>
+  </div>
+  <div class="actions">
+    <label class="btn primary" for="fileInput">Open workbook</label>
+    <input id="fileInput" type="file" accept=".xlsx,.xls,.xlsm" multiple hidden>
+    <button class="btn" id="exportBtn" type="button" hidden>Download forecast (.xlsx)</button>
+  </div>
+</header>
+
+<div class="privacy" role="note">
+  <strong>Private by design.</strong> Your file is read on this device only. This page has no server to send it to, and its security policy blocks connections to any other site.
+</div>
+
+<main id="main">
+  <section id="empty" class="dropzone" tabindex="0" aria-label="Drop a workbook here">
+    <h2>Drop CleanCar&rsquo;s consolidated financials here</h2>
+    <p>Or use <strong>Open workbook</strong>. The app looks for a multi-year income statement and a balance sheet by their row labels, so next year&rsquo;s export in the same layout works without changes.</p>
+    <p class="muted">Optional: open the peer workbook (Mister Car Wash financials) at the same time to refresh the benchmark. A built-in copy of it is used otherwise.</p>
+    <p id="loadError" class="error" hidden></p>
+  </section>
+
+  <div id="dash" hidden>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="overview" aria-selected="true">Overview</button>
+      <button role="tab" data-tab="wacc">Cost of capital</button>
+      <button role="tab" data-tab="forecast">Forecast &amp; EFN</button>
+      <button role="tab" data-tab="wc">Short-term assets</button>
+      <button role="tab" data-tab="data">Data checks</button>
+    </nav>
+
+    <section class="panel" id="tab-overview"></section>
+    <section class="panel" id="tab-wacc" hidden></section>
+    <section class="panel" id="tab-forecast" hidden></section>
+    <section class="panel" id="tab-wc" hidden></section>
+    <section class="panel" id="tab-data" hidden></section>
+  </div>
+</main>
+<footer class="foot">Figures in US dollars. Statement tables in $ thousands. Built for FIN class demo, December 2026.</footer>
+</body>
+</html>
